@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>minip canvas</title>
+<style>
+  /* Canvas chrome is deliberately "tool blue" so it never reads as part of the lofi design. */
+  :root { --tool: #2f5cff; --bg: #e9e9ec; --ink: #1d1d1f; --line: #cfcfd4; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  #bar { position: fixed; inset: 0 0 auto 0; height: 44px; display: flex; align-items: center; gap: 8px; padding: 0 12px;
+         background: #fff; border-bottom: 1px solid var(--line); z-index: 10; }
+  #bar h1 { font-size: 14px; margin: 0 8px 0 0; }
+  #bar .spacer { flex: 1; }
+  #bar button { font: inherit; padding: 5px 10px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  #bar button[aria-pressed="true"] { background: var(--tool); color: #fff; border-color: var(--tool); }
+  #zoomlabel { width: 44px; text-align: center; font-variant-numeric: tabular-nums; }
+  #viewport { position: absolute; inset: 44px 0 0 0; overflow: auto; }
+  #board { padding: 32px; width: max-content; }
+  .group { margin-bottom: 56px; }
+  .group > h2 { font-size: 18px; margin: 0 0 16px; color: #555; font-weight: 600; }
+  .frames { display: flex; gap: 40px; align-items: flex-start; }
+  .frame { display: flex; flex-direction: column; gap: 8px; }
+  .frame header { display: flex; gap: 8px; align-items: baseline; }
+  .frame header a { font-weight: 600; color: var(--ink); text-decoration: none; }
+  .frame header a:hover { color: var(--tool); }
+  .frame header .src { color: #888; font-size: 11px; }
+  .frame .note { max-width: 100%; color: #6b5b00; background: #fff6b3; border: 1px solid #e6d65c; padding: 4px 8px; border-radius: 4px; font-size: 12px; }
+  .surface { position: relative; background: #fff; border-radius: 10px; overflow: hidden; box-shadow: 0 1px 0 var(--line), 0 0 0 1px var(--line); }
+  .surface iframe { display: block; border: 0; width: 100%; height: 100%; }
+  .overlay { position: absolute; inset: 0; pointer-events: none; }
+  body.commenting .overlay { pointer-events: auto; cursor: crosshair; }
+  .pin { position: absolute; width: 24px; height: 24px; margin: -12px 0 0 -12px; border-radius: 50% 50% 50% 0; background: var(--tool); color: #fff;
+         display: grid; place-items: center; font-weight: 700; font-size: 11px; box-shadow: 0 0 0 2px #fff; pointer-events: auto; cursor: pointer; }
+  #panel { position: fixed; top: 44px; right: 0; bottom: 0; width: 320px; background: #fff; border-left: 1px solid var(--line);
+           display: flex; flex-direction: column; z-index: 9; }
+  #panel[hidden] { display: none; }
+  #panel header { padding: 12px; border-bottom: 1px solid var(--line); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  #panel header strong { flex: 1; }
+  #panel button { font: inherit; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  #panel button.primary { background: var(--tool); color: #fff; border-color: var(--tool); }
+  #comments { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; }
+  #comments li { padding: 10px 12px; border-bottom: 1px solid #eee; display: grid; grid-template-columns: 24px 1fr auto; gap: 8px; }
+  #comments .n { width: 22px; height: 22px; border-radius: 50%; background: var(--tool); color: #fff; display: grid; place-items: center; font-size: 11px; font-weight: 700; }
+  #comments .where { color: #888; font-size: 11px; }
+  #empty { padding: 16px 12px; color: #888; }
+  #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; z-index: 20; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <h1 id="title">minip canvas</h1>
+  <button id="zoomout" title="Zoom out (-)">−</button>
+  <span id="zoomlabel">50%</span>
+  <button id="zoomin" title="Zoom in (+)">+</button>
+  <button id="fit" title="Fit width (0)">Fit</button>
+  <span class="spacer"></span>
+  <button id="commentmode" aria-pressed="false" title="Comment mode (C): click a frame to pin feedback">Comment</button>
+  <button id="togglepanel" title="Show feedback list">Feedback (<span id="count">0</span>)</button>
+</div>
+<div id="viewport"><div id="board"></div></div>
+<aside id="panel" hidden>
+  <header>
+    <strong>Feedback</strong>
+    <button class="primary" id="copy" title="Copy as Markdown to paste into the chat">Copy for Claude</button>
+    <button id="clear">Clear</button>
+  </header>
+  <ul id="comments"></ul>
+  <div id="empty">Turn on <b>Comment</b> and click anywhere on a frame to pin a note. Then <b>Copy for Claude</b> and paste it into the chat (minip-feedback).</div>
+</aside>
+<div id="toast"></div>
+<script src="frames.js"></script>
+<script>
+(function () {
+  var M = window.MINIP || { title: "minip canvas", groups: [] };
+  var SIZES = { mobile: [390, 844], tablet: [834, 1112], desktop: [1280, 800] };
+  var KEY = "minip-feedback:" + location.pathname;
+  var board = document.getElementById("board");
+  var zoom = 0.5, comments = load();
+
+  document.getElementById("title").textContent = M.title;
+  document.title = M.title + " — canvas";
+
+  function load() { try { return JSON.parse(localStorage.getItem(KEY)) || []; } catch (e) { return []; } }
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(comments)); } catch (e) {} }
+  function toast(t) { var el = document.getElementById("toast"); el.textContent = t; el.classList.add("show"); setTimeout(function () { el.classList.remove("show"); }, 1600); }
+
+  var frameIndex = {};
+  (M.groups || []).forEach(function (g) {
+    var gEl = document.createElement("section"); gEl.className = "group";
+    var h = document.createElement("h2"); h.textContent = g.name; gEl.appendChild(h);
+    var row = document.createElement("div"); row.className = "frames"; gEl.appendChild(row);
+    (g.frames || []).forEach(function (f) {
+      var size = SIZES[f.device || M.device || "mobile"] || SIZES.mobile;
+      frameIndex[f.id] = f;
+      var fEl = document.createElement("article"); fEl.className = "frame"; fEl.style.width = size[0] + "px";
+      var head = document.createElement("header");
+      var a = document.createElement("a"); a.href = f.src; a.target = "_blank"; a.textContent = f.title || f.id;
+      var src = document.createElement("span"); src.className = "src"; src.textContent = f.src;
+      head.appendChild(a); head.appendChild(src); fEl.appendChild(head);
+      if (f.note) { var n = document.createElement("div"); n.className = "note"; n.textContent = f.note; fEl.appendChild(n); }
+      var surf = document.createElement("div"); surf.className = "surface"; surf.style.width = size[0] + "px"; surf.style.height = size[1] + "px";
+      var ifr = document.createElement("iframe"); ifr.src = f.src; ifr.title = f.title || f.id; ifr.loading = "lazy";
+      var ov = document.createElement("div"); ov.className = "overlay"; ov.dataset.frame = f.id;
+      ov.addEventListener("click", function (e) {
+        var r = ov.getBoundingClientRect();
+        var x = Math.round((e.clientX - r.left) / r.width * 100), y = Math.round((e.clientY - r.top) / r.height * 100);
+        var text = prompt("Feedback for “" + (f.title || f.id) + "”:");
+        if (!text) return;
+        comments.push({ frame: f.id, x: x, y: y, text: text });
+        save(); render();
+      });
+      surf.appendChild(ifr); surf.appendChild(ov); fEl.appendChild(surf); row.appendChild(fEl);
+    });
+    board.appendChild(gEl);
+  });
+
+  function render() {
+    document.querySelectorAll(".pin").forEach(function (p) { p.remove(); });
+    var list = document.getElementById("comments"); list.innerHTML = "";
+    comments.forEach(function (c, i) {
+      var ov = document.querySelector('.overlay[data-frame="' + c.frame + '"]');
+      if (ov) {
+        var pin = document.createElement("div"); pin.className = "pin"; pin.textContent = i + 1; pin.title = c.text;
+        pin.style.left = c.x + "%"; pin.style.top = c.y + "%";
+        pin.addEventListener("click", function (e) { e.stopPropagation(); openPanel(); });
+        ov.appendChild(pin);
+      }
+      var f = frameIndex[c.frame] || { title: c.frame, src: "?" };
+      var li = document.createElement("li");
+      li.innerHTML = '<span class="n"></span><div><div class="text"></div><div class="where"></div></div><button title="Remove">×</button>';
+      li.querySelector(".n").textContent = i + 1;
+      li.querySelector(".text").textContent = c.text;
+      li.querySelector(".where").textContent = (f.title || c.frame) + " · " + c.x + "% × " + c.y + "%";
+      li.querySelector("button").addEventListener("click", function () { comments.splice(i, 1); save(); render(); });
+      list.appendChild(li);
+    });
+    document.getElementById("count").textContent = comments.length;
+    document.getElementById("empty").hidden = comments.length > 0;
+  }
+
+  function markdown() {
+    var out = ["## Canvas feedback — " + M.title, ""];
+    comments.forEach(function (c, i) {
+      var f = frameIndex[c.frame] || { title: c.frame, src: "?" };
+      out.push((i + 1) + ". **" + (f.title || c.frame) + "** (`" + f.src + "`, at " + c.x + "% across, " + c.y + "% down): " + c.text);
+    });
+    return out.join("\n");
+  }
+
+  function setZoom(z) { zoom = Math.min(2, Math.max(0.1, z)); board.style.zoom = zoom; document.getElementById("zoomlabel").textContent = Math.round(zoom * 100) + "%"; }
+  function fit() { var w = board.scrollWidth / zoom; setZoom((document.getElementById("viewport").clientWidth - 16) / w); }
+  function openPanel() { document.getElementById("panel").hidden = false; }
+  function toggleComment() {
+    var on = !document.body.classList.contains("commenting");
+    document.body.classList.toggle("commenting", on);
+    document.getElementById("commentmode").setAttribute("aria-pressed", String(on));
+    if (on) openPanel();
+  }
+
+  document.getElementById("zoomin").onclick = function () { setZoom(zoom * 1.25); };
+  document.getElementById("zoomout").onclick = function () { setZoom(zoom / 1.25); };
+  document.getElementById("fit").onclick = fit;
+  document.getElementById("commentmode").onclick = toggleComment;
+  document.getElementById("togglepanel").onclick = function () { var p = document.getElementById("panel"); p.hidden = !p.hidden; };
+  document.getElementById("clear").onclick = function () { if (confirm("Remove all feedback pins?")) { comments = []; save(); render(); } };
+  document.getElementById("copy").onclick = function () {
+    var md = markdown();
+    (navigator.clipboard ? navigator.clipboard.writeText(md) : Promise.reject()).then(
+      function () { toast("Copied — paste it into the chat"); },
+      function () { prompt("Copy this:", md); }
+    );
+  };
+  document.getElementById("viewport").addEventListener("wheel", function (e) {
+    if (!e.ctrlKey && !e.metaKey) return; e.preventDefault(); setZoom(zoom * (e.deltaY < 0 ? 1.1 : 0.9));
+  }, { passive: false });
+  document.addEventListener("keydown", function (e) {
+    if (e.target.closest("input, textarea, [contenteditable]")) return;
+    if (e.key === "c" || e.key === "C") toggleComment();
+    else if (e.key === "+" || e.key === "=") setZoom(zoom * 1.25);
+    else if (e.key === "-") setZoom(zoom / 1.25);
+    else if (e.key === "0") fit();
+  });
+
+  setZoom(zoom); render();
+})();
+</script>
+</body>
+</html>
